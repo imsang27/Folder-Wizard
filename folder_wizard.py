@@ -75,13 +75,13 @@ class OperationLogger:
         operations.sort(key=lambda x: x["timestamp"], reverse=True)
         return operations[:limit]
 
-    def complete_operation(self, operation_id: str) -> None:
-        """작업 완료 상태 업데이트"""
+    def complete_operation(self, operation_id: str, status: str = "completed") -> None:
+        """작업 상태 업데이트"""
         log_file = self.get_log_file(operation_id)
         if log_file:
             with open(os.path.join(self.log_dir, log_file), 'r+') as f:
                 log_data = json.load(f)
-                log_data["status"] = "completed"
+                log_data["status"] = status
                 log_data["completed_at"] = datetime.datetime.now().isoformat()
                 f.seek(0)
                 json.dump(log_data, f, indent=2)
@@ -136,8 +136,8 @@ class FolderWizard:
         """처리할 총 파일 수 계산"""
         return sum([len(files) for _, _, files in os.walk(path)])
 
-    def rollback_operation(self, operation_id: str) -> bool:
-        """작업 롤백"""
+    def rollback_operation(self, operation_id: str, allow_incomplete: bool = False) -> bool:
+        """작업 롤백. 진행 중이던 작업을 취소할 때는 allow_incomplete를 켠다."""
         try:
             log_file = self.logger.get_log_file(operation_id)
             if not log_file:
@@ -147,7 +147,11 @@ class FolderWizard:
             with open(os.path.join(self.logger.log_dir, log_file), 'r') as f:
                 log_data = json.load(f)
 
-            if log_data["status"] != "completed":
+            if log_data["status"] == "rolled_back":
+                print("이미 롤백한 작업입니다.")
+                return False
+
+            if log_data["status"] != "completed" and not allow_incomplete:
                 print("완료되지 않은 작업은 롤백할 수 없습니다.")
                 return False
 
@@ -158,9 +162,11 @@ class FolderWizard:
                 
                 if os.path.exists(source):
                     os.makedirs(os.path.dirname(destination), exist_ok=True)
+                    destination = self.handle_filename_conflict(destination)
                     shutil.move(source, destination)
                     print(f"롤백: {source} -> {destination}")
 
+            self.logger.complete_operation(operation_id, "rolled_back")
             print(f"작업 {operation_id} 롤백 완료")
             return True
 
@@ -171,6 +177,9 @@ class FolderWizard:
     def process_up_movement(self, path: str, levels: int, delete_empty: bool) -> None:
         """상위 폴더로 파일 이동 처리"""
         try:
+            if levels < 1:
+                raise ValueError("이동할 레벨은 1 이상이어야 합니다.")
+            path = os.path.abspath(path)
             self.start_operation(path)
             
             for root, dirs, files in os.walk(path, topdown=False):
@@ -178,6 +187,10 @@ class FolderWizard:
                     time.sleep(1)  # CPU 사용률 감소를 위한 대기
                     continue
                     
+                # 기준 폴더 바로 아래 파일은 이미 맨 위에 있으므로 옮기지 않는다
+                if os.path.samefile(root, path):
+                    continue
+
                 relative_path = os.path.relpath(root, path)
                 path_parts = relative_path.split(os.sep)
                 
@@ -210,6 +223,7 @@ class FolderWizard:
                         except Exception as e:
                             self.stats['errors'].append({
                                 'file': file,
+                                'type': type(e).__name__,
                                 'error': str(e),
                                 'timestamp': datetime.datetime.now().isoformat()
                             })
@@ -232,9 +246,12 @@ class FolderWizard:
     def process_down_movement(self, path: str, delimiters: List[str], chars_to_remove: List[str]) -> None:
         """하위 폴더로 파일 이동 처리"""
         try:
+            path = os.path.abspath(path)
+            delimiters = [d for d in delimiters if d]  # 빈 구분자로는 나눌 수 없다
             self.start_operation(path)
             
-            for root, _, files in os.walk(path):
+            # 옮긴 파일을 다시 처리하지 않도록 목록을 먼저 만든다
+            for root, _, files in list(os.walk(path)):
                 while self.is_paused:
                     time.sleep(1)
                     continue
@@ -258,6 +275,9 @@ class FolderWizard:
                                 new_parts.extend(part.split(delimiter))
                             parts = new_parts
                         
+                        # 구분자가 맨 앞이나 맨 뒤에 있어 생긴 빈 조각은 버린다
+                        parts = [part for part in parts if part] or [filename]
+                        
                         new_path = root
                         for part in parts[:-1]:
                             new_path = os.path.join(new_path, part)
@@ -279,6 +299,7 @@ class FolderWizard:
                     except Exception as e:
                         self.stats['errors'].append({
                             'file': file,
+                            'type': type(e).__name__,
                             'error': str(e),
                             'timestamp': datetime.datetime.now().isoformat()
                         })
@@ -348,67 +369,6 @@ class FolderWizard:
             
         except Exception as e:
             print(f"오류 발생: {e}")
-
-    def process_up_movement(self, path: str, levels: int, delete_empty: bool) -> None:
-        """상위 폴더로 파일 이동 처리"""
-        try:
-            self.start_operation(path)
-            
-            for root, dirs, files in os.walk(path, topdown=False):
-                while self.is_paused:
-                    time.sleep(1)  # CPU 사용률 감소를 위한 대기
-                    continue
-                    
-                relative_path = os.path.relpath(root, path)
-                path_parts = relative_path.split(os.sep)
-                
-                # 지정된 레벨만큼 상위로 이동
-                target_level = max(0, len(path_parts) - levels)
-                if len(path_parts) > target_level:
-                    target_dir = os.path.join(path, *path_parts[:target_level])
-                    
-                    for file in files:
-                        while self.is_paused:
-                            time.sleep(1)
-                            continue
-                            
-                        try:
-                            current_path = os.path.join(root, file)
-                            target_path = os.path.join(target_dir, file)
-                            
-                            # 파일명 충돌 처리
-                            target_path = self.handle_filename_conflict(target_path)
-                            
-                            # 파일 이동
-                            os.makedirs(os.path.dirname(target_path), exist_ok=True)
-                            shutil.move(current_path, target_path)
-                            self.logger.log_file_move(self.current_operation_id, current_path, target_path)
-                            
-                            self.stats['processed_files'] += 1
-                            self.current_file = file
-                            self.update_progress()
-                            
-                        except Exception as e:
-                            self.stats['errors'].append({
-                                'file': file,
-                                'error': str(e),
-                                'timestamp': datetime.datetime.now().isoformat()
-                            })
-                
-                # 빈 폴더 삭제
-                if delete_empty and not os.listdir(root):
-                    try:
-                        os.rmdir(root)
-                        print(f"\n빈 폴더 삭제됨: {root}")
-                    except Exception as e:
-                        print(f"\n폴더 삭제 실패: {root} - {e}")
-            
-            self.end_operation()
-            
-        except Exception as e:
-            print(f"\n오류 발생: {e}")
-            self.cancel_operation()
-            raise
 
     @staticmethod
     def remove_chars(filename: str, chars_to_remove: List[str]) -> str:
@@ -511,10 +471,10 @@ class FolderWizard:
     def show_operation_stats(self):
         """작업 통계 표시"""
         print("\n=== 작업 통계 ===")
-        print(f"총 처리 파일: {self.stats['processed_files']}/{self.stats['total_files']}")
+        print(f"총 처리 파일: {self.stats['processed_files'] + len(self.stats['errors'])}/{self.stats['total_files']}")
         
         # 성공/실패 통계
-        success_count = self.stats['processed_files'] - len(self.stats['errors'])
+        success_count = self.stats['processed_files']
         print(f"성공: {success_count}개")
         print(f"실패: {len(self.stats['errors'])}개")
         
@@ -540,7 +500,7 @@ class FolderWizard:
             print(f"\n발생한 오류 ({len(self.stats['errors'])}개):")
             error_types = {}
             for error in self.stats['errors']:
-                error_type = type(error['error']).__name__
+                error_type = error['type']
                 error_types[error_type] = error_types.get(error_type, 0) + 1
             
             print("\n오류 유형별 통계:")
@@ -586,7 +546,7 @@ class FolderWizard:
         """현재 작업 취소"""
         if self.current_operation_id:
             print("\n작업을 취소하는 중...")
-            self.rollback_operation(self.current_operation_id)
+            self.rollback_operation(self.current_operation_id, allow_incomplete=True)
             self.stats['end_time'] = datetime.datetime.now()
             print("\n작업이 취소되었습니다.")
             self.show_operation_stats()
@@ -600,7 +560,9 @@ class FolderWizard:
             'processed_files': 0,
             'errors': [],
             'start_time': self.start_time,
-            'end_time': None
+            'end_time': None,
+            'pause_time': None,
+            'total_pause_duration': datetime.timedelta()
         }
 
     def end_operation(self) -> None:
